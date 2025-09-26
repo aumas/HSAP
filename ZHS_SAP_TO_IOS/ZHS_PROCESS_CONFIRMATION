@@ -1,0 +1,1667 @@
+FUNCTION zhs_process_confirmation.
+*"----------------------------------------------------------------------
+*"*"Local Interface:
+*"  IMPORTING
+*"     VALUE(P_AUFNR) TYPE  AUFNR
+*"     VALUE(P_VORNR) TYPE  VORNR
+*"     VALUE(P_LMNGA) TYPE  RU_LMNGA
+*"     VALUE(P_PERNR) TYPE  CO_PERNR
+*"     VALUE(P_PRINTER) TYPE  RSPOLNAME OPTIONAL
+*"     VALUE(IMP_BATCH_NUMBS) TYPE  ZIOS_TBATCH_NUMB OPTIONAL
+*"     VALUE(IMP_DT_NUMBS) TYPE  ZTRACKINGNUMBERS_T OPTIONAL
+*"     VALUE(IMP_STOCK_CHECK) TYPE  ZZ_STCK_CHK_STATUS OPTIONAL
+*"     VALUE(P_FOUND_FIXED) TYPE  FLAG OPTIONAL
+*"     VALUE(P_EXPLANATION) TYPE  CHAR255 OPTIONAL
+*"  EXPORTING
+*"     VALUE(EXP_RC) TYPE  SY-SUBRC
+*"  TABLES
+*"      RETURN STRUCTURE  BAPIRET2
+*"  EXCEPTIONS
+*"      ACTION_STOPPED
+*"----------------------------------------------------------------------
+*** Issue #24347 by DCrone 3/30/2012 ------------ *
+*** Issue #52373 by JustinZ 10/22/2013; add new type of confirmation check
+***                                     against the Drupal Nodes; if 'on
+*** Issue #92065 by DCrone 12/2014 - Add logic to handle batch managed materials.
+*&-------------------------------------------------------------------------------------*
+*&                            Modification Log                                         *
+*&-------------------------------------------------------------------------------------*
+*& Date    |Changed By  | Change                                                       *
+*&-------------------------------------------------------------------------------------*
+*& 11/26/14 MHintergardt Issue 91474 -iWorkbench Phase II milestone conf clear priorty.*
+*& 08/05/15 DCrone Issue #100402 - Add logic to check for Storm Board documentation.   *
+*& 10/21/15 DCrone Issue #103872 - Add logic to trigger creation of Storm Board        *
+*&                       documentation.                                                *
+*&-------------------------------------------------------------------------------------*
+*& Issue #11905 by MTaha 09/22/2023; Block "Confirm Final" operation if there is any open Z6 notification.
+*& CONFIRM FINAL" operation: 6595
+*&-------------------------------------------------------------------------------------
+*&14/04/2024 FCHING MIS-12815-iAssemble-Adding a new icon to the app
+*&07/15/2024 FCHIN  MIS-13044_NGC - Change OP 6595 to OP 6499 to check patches o
+*&-------------------------------------------------------------------------------------*
+
+  DATA: l_lmnga(20) TYPE c,
+        l_symsgv    TYPE symsgv,
+        l_symsgv2   TYPE symsgv,      "<I>MIS-10787 DCrone 9/2022
+        xprinter    TYPE  rspolname.
+  DATA: lv_model TYPE matnr.
+  DATA: lt_certs TYPE zcert_str_messages_tt,
+        ls_cert  TYPE zcert_str_messages.
+  DATA: lv_cert_rule TYPE zcert_rule.
+  DATA: ls_return TYPE bapiret2.
+
+  DATA: lv_afru TYPE afru.            "MIS-160 DCrone 3/2018
+
+  DATA: gv_sernr      TYPE gernr,      " Serial Number
+        w_padestf     LIKE zmframesize_ll-padest,
+        w_zzframesize LIKE mara-zzframe_size,
+        w_kdauf       LIKE aufk-kdauf,
+        w_plnbez      LIKE afko-plnbez,
+        w_padest      LIKE tsp03d-padest,
+        w_pamodel     LIKE tsp03d-pamodel,
+        w_paprosname  LIKE tsp03d-paprosname.
+  DATA: subrc LIKE sy-subrc.
+  DATA: root_directory   TYPE string.       "Issue #103872 DCrone 10/21/2015
+  DATA: gv_job     TYPE tbtcjob-jobname.    "Issue #103872 DCrone 10/21/2015
+  DATA: gv_jobnbr  TYPE tbtcjob-jobcount.   "Issue #103872 DCrone 10/21/2015
+  DATA: gv_jobnam  TYPE tbtcjob-jobname.    "Issue #103872 DCrone 10/21/2015
+  DATA: gv_del_err TYPE xfeld.              "<I>MIS-7245 DCrone 11/1/2020
+  DATA: c_assemble TYPE xfeld VALUE abap_true. "<I>MIS-7135 DCrone 5/2021
+  DATA: lv_sn_oper TYPE vornr.              "<I>MIS-10952 DCrone 10/2022
+  DATA: lv_ml_oper TYPE vornr.              "<I>MIS-10656 DCrone 11/2022
+  DATA: lv_comp_oper TYPE vornr.            "<I>MIS-10555/MIS-10956 DCrone 03/2023
+*<I>MIS-11057 DCrone 10/2022 - B
+  DATA: lv_wf_triggered TYPE xfeld.
+  DATA: lt_worklist TYPE TABLE OF swr_wihdr,
+        ls_worklist TYPE swr_wihdr.
+*<I>MIS-11057 DCrone 10/2022 - E
+*  DATA: l_condition_id TYPE hrrhdb-condition.
+*  DATA: l_extend     TYPE hrrhdb-extend.
+*  DATA: l_infty      TYPE plog-infty.
+*  DATA: l_istat      TYPE plog-istat.
+*  DATA: l_objtype    TYPE fopc_objtype.
+*  DATA: l_type       TYPE fopch_type.
+*  DATA: l_begda      TYPE objec-begda.
+*  DATA: l_endda      TYPE objec-endda.
+*  DATA: l_object     TYPE hrobject.
+*  DATA: lt_innnn_part TYPE TABLE OF p1803.
+*  DATA: lt_objects   TYPE TABLE OF hrobject.
+*  DATA: lt_struc     TYPE TABLE OF struc.
+*  DATA: l_struc      TYPE struc.
+*  DATA: lt_objec     TYPE TABLE OF objec.
+*  DATA: l_objec      TYPE objec.
+*  DATA: l_objid      TYPE plog-objid.
+*  DATA: l_otype_comm TYPE otype.
+*  DATA: l_plvar      TYPE objec-plvar.
+*  DATA: l_number_objec       TYPE i.
+*  DATA: l_number_objec_count TYPE i.
+
+  TYPES: BEGIN OF t_workctr,
+           aufnr TYPE aufnr,
+           aufpl TYPE co_aufpl,
+           vornr TYPE vornr,
+           arbid TYPE arbid,
+           arbpl TYPE arbpl,
+         END OF t_workctr.
+  DATA: ls_workctr TYPE t_workctr,
+        li_workctr TYPE TABLE OF t_workctr.
+  TYPES: BEGIN OF t_hrpdata,
+           plvar TYPE plvar,
+           otype TYPE otype,
+           begda TYPE begdatum,
+           endda TYPE enddatum,
+           otjid TYPE otjid,
+           stext TYPE stext,
+           objid TYPE hrobjid,
+           relat TYPE relat,
+           varyf TYPE varyf,
+         END OF t_hrpdata.
+  DATA: ls_hrpdata TYPE t_hrpdata,
+        li_hrpdata TYPE TABLE OF t_hrpdata.
+
+  DATA: act_objec TYPE objec OCCURS 0 WITH HEADER LINE.
+  DATA: act_struc TYPE struc OCCURS 0 WITH HEADER LINE.
+
+
+*<I>MIS-10555/MIS-10956 DCrone 03/2023 - B
+  DATA: lt_zzss_confirmed TYPE STANDARD TABLE OF zzss_confirmed,
+        lv_zzss_confirmed TYPE zzss_confirmed.
+*<I>MIS-10555/MIS-10956 DCrone 03/2023 - E
+
+  DATA: lv_serno TYPE gernr.                       "MIS-12468 RSCHAMHART 11/2023
+  DATA: lr_notif_type    TYPE RANGE OF qmart,      "<I>MIS-11905 MTaha 09/22/2023
+        lr_system_status TYPE RANGE OF j_status.   "<I>MIS-11905 MTaha 09/22/2023
+  DATA: lr_frame_auth TYPE RANGE OF zzframe_size. "Skip authorization check for some frame size
+
+  exp_rc = '0'."MIS-12815 - FCHING
+  CLEAR return. REFRESH return[].
+  CLEAR gt_return. REFRESH gt_return[].
+
+  p_aufnr = |{ p_aufnr ALPHA = IN }|.
+  p_vornr = |{ p_vornr ALPHA = IN }|.
+  p_pernr = |{ p_pernr ALPHA = IN }|.
+  p_printer = |{ p_printer ALPHA = IN }|.
+
+* Validate Personnel Number
+  PERFORM validate_personal_number CHANGING p_pernr return[].
+  IF return[] IS NOT INITIAL.
+    exp_rc = '1'.
+    RETURN.
+  ENDIF.
+
+* Cust Config
+  PERFORM get_set_range:
+    USING 'SD_FRAME_SIZE_EX_AUTH'  CHANGING lr_frame_auth.
+
+*  SHIFT p_aufnr RIGHT DELETING TRAILING space.
+*  OVERLAY p_aufnr WITH '000000000000'.
+*  SHIFT p_pernr RIGHT DELETING TRAILING space.
+*  OVERLAY p_pernr WITH '00000000'.
+** Format import parameters for external function call.
+*  CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+*    EXPORTING
+*      input  = p_aufnr
+*    IMPORTING
+*      output = p_aufnr.
+*
+*  CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+*    EXPORTING
+*      input  = p_vornr
+*    IMPORTING
+*      output = p_vornr.
+*
+*  CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+*    EXPORTING
+*      input  = p_pernr
+*    IMPORTING
+*      output = p_pernr.
+*
+*  CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+*    EXPORTING
+*      input  = p_printer
+*    IMPORTING
+*      output = p_printer.
+*
+** 1 - Confirm that entered personell number is active.
+*  CALL FUNCTION 'RP_CHECK_PERNR'
+*    EXPORTING
+*      beg               = sy-datum
+*      pnr               = p_pernr
+*    EXCEPTIONS
+*      data_fault        = 1
+*      person_not_active = 2
+*      person_unknown    = 3
+*      exit_fault        = 4
+*      pernr_missing     = 5
+*      date_missing      = 6
+*      OTHERS            = 7.
+*
+*  IF sy-subrc <> 0.
+*    exp_rc = '1'.
+*
+*    CLEAR l_symsgv.
+*    l_symsgv = p_pernr.
+*    CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+*      EXPORTING
+*        type   = 'E'
+*        cl     = 'RU'
+*        number = '040'
+*        par1   = l_symsgv
+*        par2   = ''
+*        par3   = ''
+*        par4   = ''
+*      IMPORTING
+*        return = gs_return.
+*
+*    IF NOT gs_return IS INITIAL.
+*      APPEND gs_return TO return.
+*    ENDIF.
+*    RETURN.
+*  ENDIF.
+
+*- MIS-14471 Validate authorization
+  SELECT SINGLE zparam_value FROM ziosparams
+     INTO @DATA(ldv_asinv)
+     WHERE param_name = 'IASSEMBLE_INVENTORY'.
+  IF sy-subrc IS INITIAL.
+    CLEAR: li_workctr, li_hrpdata.
+    SELECT a~aufnr a~aufpl b~vornr b~arbid c~arbpl
+      FROM afko AS a
+       INNER JOIN afvc AS b ON b~aufpl = a~aufpl AND
+                               b~vornr = p_vornr
+        INNER JOIN crhd AS c ON c~objty = 'A' AND
+                                c~objid = b~arbid AND
+                                c~lvorm = space
+        INTO TABLE li_workctr
+        WHERE a~aufnr = p_aufnr.
+    READ TABLE li_workctr INTO ls_workctr INDEX 1.
+    IF sy-subrc IS INITIAL AND ls_workctr-arbpl = ldv_asinv.
+      SELECT SINGLE * INTO @DATA(ls_hrp1000)
+          FROM hrp1000
+          WHERE plvar = '01'
+          AND   otype = 'O'
+          AND   stext = 'Inventory'.
+      " Read structure using RH_STRUC_GET
+      IF sy-subrc IS INITIAL AND ls_hrp1000-objid IS NOT INITIAL.
+        CALL FUNCTION 'RH_STRUC_GET'
+          EXPORTING
+            act_otype      = 'O'             " Org Unit
+            act_objid      = ls_hrp1000-objid         " Inventory Org Unit
+            act_wegid      = 'SBES'
+            act_plvar      = '01'            " Plan version (usually 01)
+            act_tdepth     = 3
+            act_begda      = sy-datum
+            act_endda      = sy-datum
+          TABLES
+            result_objec   = act_objec
+            result_struc   = act_struc
+          EXCEPTIONS
+            no_plvar_found = 1
+            no_entry_found = 2
+            OTHERS         = 3.
+
+*      SELECT a~plvar a~otype a~begda a~endda a~otjid a~stext
+*             b~objid b~relat b~varyf
+*          FROM hrp1000 AS a
+*        INNER JOIN hrp1001 AS b ON b~otype = 'P' AND
+*                                   b~rsign = 'B' AND
+*                                   b~varyf = a~otjid
+*        INTO TABLE li_hrpdata
+*        WHERE a~plvar = '01'
+*        AND   a~otype = 'S'
+*        AND   a~istat = '1'
+*        AND   a~stext LIKE 'Inventory A%'.
+
+        " check whether the employee ID is part of Inventory group
+        READ TABLE act_objec WITH KEY otype = 'P' realo = p_pernr.
+        IF sy-subrc IS NOT INITIAL.
+          " No authorization to confirm this operation. Contact Inventory kitting supervisor for assistance
+          CLEAR l_symsgv.
+          l_symsgv = p_vornr.
+          CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+            EXPORTING
+              type   = 'E'
+              cl     = 'ZQM01'
+              number = '122'
+              par1   = l_symsgv
+              par2   = ''
+              par3   = ''
+              par4   = ''
+            IMPORTING
+              return = gs_return.
+          IF NOT gs_return IS INITIAL.
+            APPEND gs_return TO return.
+          ENDIF.
+          RETURN.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+*- Validate that documentation is in place for Storm Machines.
+*- Start of insert Issue #103872 -------------------------------------- *
+  CLEAR: lv_obknr, lv_equnr, lv_sernr, lv_zzstorm_software.
+
+* Object Number
+  SELECT SINGLE obknr INTO lv_obknr FROM ser05
+    WHERE ppaufnr = p_aufnr.
+
+* Equipment Number
+  IF NOT lv_obknr IS INITIAL.
+    SELECT SINGLE equnr
+                  sernr       "<I>MIS-11905 MTaha 09/22/2023
+           INTO ( lv_equnr,
+                  lv_serno )  "<I>MIS-11905 MTaha 09/22/2023
+           FROM objk
+      WHERE obknr = lv_obknr.
+
+* Storm Software check.
+    IF NOT lv_equnr IS INITIAL.
+      SELECT SINGLE sernr zzstorm_software INTO (lv_sernr, lv_zzstorm_software ) FROM equi
+        WHERE equnr = lv_equnr.
+    ENDIF.
+  ENDIF.
+
+* Plant for Order
+  SELECT SINGLE werks INTO gv_werks FROM aufk
+    WHERE aufnr = p_aufnr.
+
+* <I>MIS-12468 RSCHAMHART 11/2023 - B
+* On each operation, check if there are any materials allocated which are classified with class
+* HAAS_BOARD_SN. Then check for characteristic SERIALIZED_SCAN, if characteristic value = YES
+* then we will require user to scan part serial number.
+
+  CALL FUNCTION 'ZHS_NGC_CHECK_BOARD_IS_SCANNED'
+    EXPORTING
+      imp_aufnr               = p_aufnr
+      imp_vornr               = p_vornr
+      imp_sernr               = lv_serno
+    TABLES
+      return                  = return
+    EXCEPTIONS
+      too_many_serial_numbers = 0.
+
+  IF NOT return[] IS INITIAL.
+
+    RETURN.
+
+  ENDIF.
+* <I>MIS-12468 RSCHAMHART 11/2023 - E
+
+*- Operation Specific Validations.
+  CASE p_vornr.
+*<I>MIS-12488 RSCHAMHART 03/2024 - I
+    WHEN '2350'.                                        "0001 Earlier                         "MIS-13935 02.2025 Jdsouza
+*... inserts entry in Hose Cutter Runtime DB table for hose feeder specific parts
+*... found for the machine ID
+      CALL FUNCTION 'Z_HOSE_INSERT_HOSE_CUTTER_DB'
+        EXPORTING
+          imp_aufnr           = p_aufnr
+          imp_vornr           = p_vornr
+          imp_type            = 1  " machine id
+        IMPORTING
+          return              = gs_return
+        EXCEPTIONS
+          parameter_is_blank  = 0      " messages are returned in gs_return
+          no_data_found       = 0
+          sql_error_cutter_db = 0
+          OTHERS              = 0.
+
+      IF NOT gs_return IS INITIAL.
+
+        APPEND gs_return TO return.
+        exp_rc = '4'.
+        RETURN.
+
+      ENDIF.
+*<I>MIS-12488 RSCHAMHART 03/2024 - E
+
+    WHEN '6555'.
+      IF sy-sysid NE 'P1D'.
+*- Validate Storm board documentation exists and attach documents to corresponding DIR.
+        PERFORM storm_doc_validation USING p_aufnr lv_sernr exp_rc.
+
+        IF NOT gs_return IS INITIAL.
+          APPEND gs_return TO return.
+          RETURN.
+        ENDIF.
+      ENDIF.
+
+*<I>MIS-11905 MTaha 09/22/2023 - BOI
+    WHEN '6499'.  """ OP 'CONFIRM COMPLETE'
+      DATA: lv_msg3 TYPE syst_msgv,
+            lv_msg4 TYPE syst_msgv.
+*** To get notification type
+      CALL FUNCTION 'Z_IOSPARAM_GET_RANGE_OF_VALS'
+        EXPORTING
+          i_paramname         = 'NOTIFICATION_TYPE'
+          i_separator         = ';'
+          i_field_name        = 'QMART'
+        IMPORTING
+          e_range             = lr_notif_type
+        EXCEPTIONS
+          parameter_not_found = 1
+          OTHERS              = 2.
+
+*** Get notifications w.r.t to serial No
+      SELECT qmnum,
+             qmart,
+             objnr
+        FROM qmel
+        INTO TABLE @DATA(it_qmel)
+        WHERE qmart IN @lr_notif_type
+        AND serialnr EQ @lv_serno
+        AND priok EQ 'N'.
+*-- Get notification coordinators
+      IF it_qmel[] IS NOT INITIAL.
+        SELECT *
+          FROM ihpa
+          INTO TABLE @DATA(lt_ihpa) FOR ALL ENTRIES IN @it_qmel
+          WHERE objnr  EQ @it_qmel-objnr
+          AND   parvw  EQ 'KU'
+          AND   kzloesch EQ @abap_false.
+*-- Get Person(coordinator) number
+        IF NOT lt_ihpa[] IS INITIAL.
+          SELECT bname,
+                 persnumber
+            FROM usr21
+            INTO TABLE @DATA(lt_usr21)
+            FOR ALL ENTRIES IN @lt_ihpa
+            WHERE bname EQ @lt_ihpa-parnr.
+*-- Get Person(coordinator) full name
+          IF NOT lt_usr21[] IS INITIAL.
+            SELECT persnumber,
+                   name_text
+              FROM adrp
+              INTO TABLE @DATA(lt_adrp)
+              FOR ALL ENTRIES IN @lt_usr21
+              WHERE persnumber EQ @lt_usr21-persnumber.
+          ENDIF.
+        ENDIF.
+*** Get system status(Notification completed'NOCO' & Notification (internal)'NOTI') & User status(Machine Released'REL')
+        CALL FUNCTION 'Z_IOSPARAM_GET_RANGE_OF_VALS'
+          EXPORTING
+            i_paramname         = 'SYSTEM_STATUS'
+            i_separator         = ';'
+            i_field_name        = 'STAT'
+          IMPORTING
+            e_range             = lr_system_status
+          EXCEPTIONS
+            parameter_not_found = 1
+            OTHERS              = 2.
+*** Check for each notification
+        LOOP AT it_qmel ASSIGNING FIELD-SYMBOL(<fs_qmel>).
+          SELECT objnr,
+                 stat,
+                 inact
+            FROM jest
+            INTO TABLE @DATA(it_jest)
+            WHERE objnr EQ @<fs_qmel>-objnr
+            AND   stat  IN @lr_system_status
+            AND   inact EQ @abap_false.
+          IF sy-subrc <> 0.
+*-- Read notification coordinator
+            DATA(lv_coordinator) = VALUE #( lt_ihpa[ objnr = <fs_qmel>-objnr ]-parnr OPTIONAL ).
+            IF lv_coordinator IS NOT INITIAL.
+*-- Read Person(coordinator) number
+              DATA(lv_persnumber) = VALUE #( lt_usr21[ bname = lv_coordinator ]-persnumber OPTIONAL ).
+              IF lv_persnumber IS NOT INITIAL.
+*-- Read Person(coordinator) full name
+                DATA(lv_name_txt) = VALUE #( lt_adrp[ persnumber = lv_persnumber ]-name_text OPTIONAL ).
+                IF lv_name_txt IS NOT INITIAL.
+*-- Assign Coordinator
+                  lv_msg2 = lv_name_txt.
+                ENDIF.
+              ENDIF.
+            ENDIF.
+*-- Assign notificationn NO.
+            lv_msg4 = <fs_qmel>-qmnum.
+            lv_msg1 = 'Please contact'.
+            lv_msg3 = '. Open Notification is'.
+*** Error validation & stop further processing
+            CLEAR gs_return.
+            CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+              EXPORTING
+                type   = 'E'
+                cl     = 'ZIOS'
+                number = '706'
+                par1   = lv_msg1
+                par2   = lv_msg2
+                par3   = lv_msg3
+                par4   = lv_msg4
+              IMPORTING
+                return = gs_return.
+            IF NOT gs_return IS INITIAL.
+              APPEND gs_return TO return.
+              exp_rc = '4'.
+              RETURN.
+            ENDIF.
+          ENDIF.
+          CLEAR: lv_coordinator, lv_persnumber, lv_name_txt.
+        ENDLOOP.
+      ENDIF.
+*<I>MIS-11905 MTaha 09/22/2023 - EOI
+
+*<I>MIS-12468 RSCHAMHART 11/2023 - B
+    WHEN '6595'.  """ OP 'CONFIRM FINAL'
+*... Capture Mac Address from Diagnostic file (file is inside error report zip file in MBR DIR),
+*... and then populate - SAP/Variant equipment record.
+*... Nightly batch jobs will copy mac address value from the - SAP/Variant equipment record to
+*... top level equipment record.
+      CALL FUNCTION 'ZHS_NGC_UPDATE_MAC_ADDRS_EQUIP'
+        EXPORTING
+          imp_equnr  = lv_equnr
+          imp_sernr  = lv_sernr
+          imp_aufnr  = p_aufnr
+          imp_update = 'X'
+        IMPORTING
+          return     = gs_return.
+
+      IF NOT gs_return IS INITIAL.
+
+        APPEND gs_return TO return.
+        exp_rc = '4'.
+        RETURN.
+
+      ENDIF.
+*<I>MIS-12468 RSCHAMHART 11/2023 - E
+
+  ENDCASE.
+
+  DATA: lv_msg_str TYPE string.
+
+  DATA: lo_patch TYPE REF TO lcl_patch_checker.
+
+  DATA: msg_exception TYPE REF TO cx_eewa_misc_msg.
+
+  SELECT SINGLE zparam_value FROM ziosparams INTO @DATA(ldv_pval1)
+*{BEGIN OF FCHING MIS-13044
+*         WHERE param_name = 'ECOM_SHIFT_OPERATION'.
+    WHERE param_name = 'NGC_PATCH_COMPARE'.
+*}END OF FCHING MIS-13044
+  IF syst-subrc IS INITIAL AND p_vornr = ldv_pval1.
+
+    TRY.
+
+        CREATE OBJECT lo_patch
+          EXPORTING
+            iv_aufnr = p_aufnr.
+
+        lo_patch->main( ).       " commit work inside!
+
+      CATCH cx_eewa_misc_msg INTO msg_exception.
+
+        IF NOT msg_exception->previous IS INITIAL.
+
+          msg_exception ?= msg_exception->previous.
+
+        ENDIF.
+
+        ls_return-type       = msg_exception->if_t100_dyn_msg~msgty.
+        ls_return-id         = msg_exception->if_t100_message~t100key-msgid.
+        ls_return-number     = msg_exception->if_t100_message~t100key-msgno.
+        ls_return-message_v1 = msg_exception->if_t100_dyn_msg~msgv1.
+        ls_return-message_v2 = msg_exception->if_t100_dyn_msg~msgv2.
+        ls_return-message_v3 = msg_exception->if_t100_dyn_msg~msgv3.
+        ls_return-message_v4 = msg_exception->if_t100_dyn_msg~msgv4.
+        ls_return-message    = msg_exception->get_text( ).
+
+        APPEND ls_return TO return[]. CLEAR ls_return.
+        RETURN.
+
+    ENDTRY.
+
+  ENDIF.
+
+  IF NOT imp_batch_numbs[] IS INITIAL.
+
+    LOOP AT imp_batch_numbs ASSIGNING <batch>.
+      CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+        EXPORTING
+          input  = <batch>-matnr
+        IMPORTING
+          output = <batch>-matnr.
+
+      CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+        EXPORTING
+          input  = <batch>-charg
+        IMPORTING
+          output = <batch>-charg.
+
+      CLEAR gv_werks.
+      SELECT SINGLE pwerk INTO gv_werks FROM afpo
+        WHERE aufnr = p_aufnr.
+
+      CLEAR gv_mcha.
+      SELECT * FROM mchb INTO gv_mchb UP TO 1 ROWS
+        WHERE matnr = <batch>-matnr AND
+              werks = gv_werks AND
+              charg = <batch>-charg AND
+              clabs > 0.
+      ENDSELECT.
+
+      IF sy-subrc NE 0.
+
+        CLEAR: lv_msg1, lv_msg2.
+        lv_msg1 = <batch>-charg.
+        lv_msg2 = <batch>-matnr.
+
+        CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+          EXPORTING
+            type   = 'E'
+            cl     = 'ZM01'
+            number = '164'
+            par1   = lv_msg1
+            par2   = lv_msg2
+            par3   = ''
+            par4   = ''
+          IMPORTING
+            return = gs_return.
+
+        IF NOT gs_return IS INITIAL.
+          APPEND gs_return TO return.
+          exp_rc = '4'.
+          RETURN.
+        ENDIF.
+      ELSE.
+        IF gv_mchb-clabs LE 0.
+          CLEAR: lv_msg1, lv_msg2.
+          lv_msg1 = <batch>-charg.
+
+          CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+            EXPORTING
+              type   = 'E'
+              cl     = 'ZM01'
+              number = '165'
+              par1   = lv_msg1
+              par2   = ''
+              par3   = ''
+              par4   = ''
+            IMPORTING
+              return = gs_return.
+
+          IF NOT gs_return IS INITIAL.
+            APPEND gs_return TO return.
+            exp_rc = '4'.
+            RETURN.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+
+    ENDLOOP.
+
+    CLEAR gt_batches. FREE gt_batches.
+    gt_batches[] = imp_batch_numbs[].
+  ENDIF.
+
+  DATA: lv_fvalu       TYPE ztc009_cust-fvalu,
+        lv_fvalu2      TYPE ztc009_cust-fvalu,
+        lv_sltxa1      TYPE ltxa1,
+        lt_s1txali     TYPE STANDARD TABLE OF ltxa1,
+        lv_uname       TYPE syuname,
+        lv_usrid       TYPE sysid,
+        lv_matkl       TYPE matkl,
+        lv_frame_size  TYPE zzframe_size, "INS JHE MIS-14642
+        lv_matnr       TYPE matnr,
+        lv_werks       TYPE werks_d,           "<I>MIS-10555/MIS-10956 DCrone 2/2023
+        lv_ecom_sto    TYPE xfeld,             "<I>MIS-10555/MIS-10956 DCrone 6/2024
+        lv_addon_sto   TYPE xfeld,             "<I>MIS-10555/MIS-10956 DCrone 6/2024
+        lv_object_type TYPE swo_objtyp,        "<I>MIS-10555/MIS-10956 DCrone 6/2024
+        lv_aufpl       LIKE afko-aufpl,
+        lv_steus       LIKE afvc-steus,
+        lv_wfkey       TYPE swotobjid-objkey,
+        lv_wfkey_ao    TYPE swotobjid-objkey,  "MIS-13339 DCrone 7/2024
+        lv_flag(1)     TYPE c,
+        lv_flag2(1)    TYPE c.
+
+* Constants
+  CONSTANTS: c_dir(30) TYPE c      VALUE '\\haassapfs1\Storm_Software\',
+             c_int(20) TYPE c      VALUE '\PrdOrd_Initial\',
+             c_expl(1) TYPE c      VALUE 'E'.
+
+
+  CLEAR: lv_fvalu, lv_usrid, lv_uname, lv_flag, lv_flag2.
+  CLEAR: lv_fvalu2, lv_sltxa1.
+  CLEAR: lt_s1txali[].
+
+*<I>MIS-10555/MIS-10956 DCrone 6/2024 - B
+  CLEAR: lv_object_type.
+  SELECT SINGLE zparam_value INTO @DATA(ldv_shipping_revamp) FROM ziosparams
+    WHERE param_name = 'SHIPPING_REVAMP'.
+*<I>MIS-10555/MIS-10956 DCrone 6/2024 - E
+*
+
+* Check global parameter to get first Shipping Department operation.
+  SELECT SINGLE fvalu INTO lv_fvalu FROM ztc009_cust
+    WHERE fname = 'P1VORNR'.
+
+* Get global parameter for Next Generation Software Creation operation.
+
+  SELECT SINGLE fvalu INTO lv_fvalu2 FROM ztc009_cust
+    WHERE fname = 'P1SVORNR'.
+
+  IF lv_fvalu2 IS NOT INITIAL.
+    MOVE lv_fvalu2 TO lv_sltxa1.
+  ENDIF.
+
+* MIS-8637. Begin Insert. 07/2021 (allow for multiple operations)
+* Get ZIOS parameter for NGC Initial files creation (Final files above).
+
+  CALL FUNCTION 'Z_IOSPARAM_GET_TABLE_OF_VALS'
+    EXPORTING
+      i_paramname = 'P1SVORNRI'
+    IMPORTING
+      e_tab       = lt_s1txali.
+
+  IF sy-subrc <> 0.
+*   no error handling required
+  ENDIF.
+
+
+* Get material number.
+  CLEAR lv_matnr.
+  SELECT SINGLE matnr INTO lv_matnr FROM ztpp_prdwrkbench WHERE aufnr =
+    p_aufnr.
+
+*<I>MIS-10787 DCrone 9/2022 - B
+*- Do authorization check for Start of Production by Operation and Frame Size...
+  DATA: lv_sop_authorized TYPE char1,
+        lv_zzframe_size   TYPE zzframe_size.
+  CLEAR: lv_sop_authorized,
+         lv_zzframe_size.
+
+  CALL FUNCTION 'ZZSOP_AUTH_CHECK'
+    EXPORTING
+      imp_vornr      = p_vornr
+      imp_pernr      = p_pernr
+      imp_matnr      = lv_matnr
+    IMPORTING
+      exp_authorized = lv_sop_authorized
+      exp_framesize  = lv_zzframe_size.
+
+  IF lv_sop_authorized = 'N'.
+    exp_rc = '4'.
+
+    CLEAR: l_symsgv, l_symsgv2.
+    l_symsgv = p_vornr.
+    l_symsgv2 = lv_zzframe_size.
+
+    CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+      EXPORTING
+        type   = 'E'
+        cl     = 'ZIOS'
+        number = '705'
+        par1   = l_symsgv
+        par2   = l_symsgv2
+        par3   = ''
+        par4   = ''
+      IMPORTING
+        return = gs_return.
+
+    IF NOT gs_return IS INITIAL.
+      APPEND gs_return TO return.
+    ENDIF.
+    RETURN.
+  ENDIF.
+*<I>MIS-10787 DCrone 9/2022 - E
+
+* Check material group.
+  CLEAR lv_matkl.
+  SELECT SINGLE matkl zzframe_size INTO ( lv_matkl, lv_frame_size ) FROM mara
+    WHERE matnr = lv_matnr.
+
+  IF ( lv_matkl = 'S17' OR             "Vertical Machine
+       lv_matkl = 'S18' OR             "Horizontal Machine
+       lv_matkl = 'S19' OR             "Lathe
+       lv_matkl = 'S27' OR             "APL
+       lv_matkl = 'S28' OR             "Robots
+       lv_matkl = 'VARRBT' OR          "Robot Variant
+       lv_matkl = 'VARVMC' OR          "Verical Machine Variant
+       lv_matkl = 'VARHMC' OR          "Horizontal Machine Variant
+       lv_matkl = 'VARLATHE' ) AND          "Lathe Variant
+     ( lr_frame_auth[] IS INITIAL OR lv_frame_size NOT IN lr_frame_auth ). "INS JHE 09/25/2025
+
+    lv_flag = 'X'.
+
+    IF NOT lv_fvalu IS INITIAL.
+*- Check that current operation is GE first shipping department operation.
+      IF p_vornr GE lv_fvalu.
+
+        lv_flag2 = 'X'.           "Machine Parts that have entered shipping department operations
+
+*- Get user name for authority check.
+        SELECT SINGLE usrid INTO lv_usrid FROM pa0105
+          WHERE pernr = p_pernr AND
+                begda LE sy-datum AND
+                endda GE sy-datum.
+
+        lv_uname = lv_usrid.
+
+        AUTHORITY-CHECK OBJECT 'ZSHIPCONF' FOR USER lv_uname
+        ID 'ACTVT' FIELD '01'.
+
+        IF NOT sy-subrc = 0.
+
+          CLEAR l_symsgv.
+          l_symsgv = lv_fvalu.
+
+          CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+            EXPORTING
+              type   = 'E'
+              cl     = 'ZM01'
+              number = '156'
+              par1   = l_symsgv
+              par2   = ''
+              par3   = ''
+              par4   = ''
+            IMPORTING
+              return = gs_return.
+
+          IF NOT gs_return IS INITIAL.
+            APPEND gs_return TO return.
+            exp_rc = '4'.
+
+            RETURN.
+          ENDIF.
+
+        ENDIF.
+
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+*- Validate that previous operations have been confirmed before moving forward.
+
+  PERFORM validate_sequence USING p_aufnr p_vornr.
+  IF gv_error = 'X'.
+    return[] = gt_return[].
+    CLEAR gt_return. FREE gt_return.
+    exp_rc = '4'.
+    RETURN.
+  ENDIF.
+
+*- After Machines have entered shipping operations, no longer check training.
+  IF lv_flag2 IS INITIAL.
+
+*** Begin Insert 52373 Justin Z - check if new 'cert check' is on
+    DATA: lv_objid TYPE hrp1000-objid.
+    SELECT SINGLE matnr FROM afpo INTO lv_model WHERE aufnr = p_aufnr.
+    CALL FUNCTION 'Z_WEB_SERV_CERT_CONF_CHECK'
+      EXPORTING
+        i_material     = lv_model
+        i_emp          = p_pernr
+        i_vornr        = p_vornr
+        i_log_in_table = 'X'     "log attempt in table
+        i_aufnr        = p_aufnr
+      IMPORTING
+        exp_tab_nodes  = lt_certs
+        exp_cert_rule  = lv_cert_rule.
+
+    IF lv_cert_rule <> '01' AND
+       lv_cert_rule IS NOT INITIAL.
+*     The Certification Rule is 'Active'
+      SORT lt_certs BY status DESCENDING.
+*     Report one message; starting with worse first
+      READ TABLE lt_certs INTO ls_cert WITH KEY mess_type = 'E'.
+      IF sy-subrc IS INITIAL.
+*       Give Certification error message
+        ls_return-type = 'E'.
+        ls_return-message = ls_cert-message_text.
+        ls_return-id      = 'TRAINING'.
+      ELSE.
+        READ TABLE lt_certs INTO ls_cert WITH KEY mess_type = 'W'.
+        IF sy-subrc IS INITIAL.
+          ls_return-type = 'W'.
+          ls_return-message = ls_cert-message_text.
+          ls_return-id      = 'TRAINING'.
+          SELECT SINGLE training_objid FROM zdir_drupal INTO lv_objid
+                 WHERE drupal_node = ls_cert-drupal_node.
+          PERFORM send_email_new USING p_pernr
+                                       p_vornr
+                                       lv_model
+                                       p_aufnr
+                                       lv_objid.
+        ENDIF.
+      ENDIF.
+      IF ls_return IS NOT INITIAL.
+        APPEND ls_return TO return.
+        IF ls_return-type = 'E'.
+          exp_rc = '2'.
+          RETURN.
+        ENDIF.
+      ENDIF.
+    ELSE.
+* 2 - First Confirm that user has completed training and is authorized to complete this operation.
+      PERFORM check_training USING p_aufnr p_vornr p_pernr.
+      IF gv_error = 'X'.
+        return[] = gt_return[].
+        CLEAR gt_return. FREE gt_return.
+        exp_rc = '2'.
+        RETURN.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+* 3 - Perform initial Goods Reciept validations.
+  PERFORM goods_reciept_validate USING p_aufnr p_vornr p_lmnga p_pernr.
+  IF gv_error = 'X'.
+    return[] = gt_return[].
+    CLEAR gt_return. FREE gt_return.
+    exp_rc = '3'.
+    RETURN.
+  ENDIF.
+
+*<M>MIS-11155/MIS-10956 DCrone 3/2023 - B
+*** Logic moved from further down in the code ***
+*- Get the serial number label operation here. The stock check functionality below uses the same operation.
+  CLEAR lv_sn_oper.
+  SELECT SINGLE zparam_value INTO @DATA(ldv_sn_label_oper) FROM ziosparams
+    WHERE param_name = 'SERIAL_NO_LABEL_OPER'.
+
+  IF sy-subrc = 0 AND ldv_sn_label_oper IS NOT INITIAL.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+      EXPORTING
+        input  = ldv_sn_label_oper
+      IMPORTING
+        output = lv_sn_oper.
+  ELSE.
+    lv_sn_oper = '6595'.
+  ENDIF.
+
+*<I>MIS-10555 DCrone 2023 - B
+
+*  IF p_vornr = lv_sn_oper AND
+*     imp_stock_check = 2.
+*
+**- Do shipping material stock check.
+*    REFRESH lt_zzss_confirmed.
+*    PERFORM shipping_mat_stock_chk TABLES lt_zzss_confirmed
+*                                   USING p_aufnr.
+*
+*    IF gv_error = 'X'.
+*      return[] = gt_return[].
+*      CLEAR gt_return. FREE: gt_return, lt_zzss_confirmed.
+*      exp_rc = '6'.
+*      RETURN.
+*    ENDIF.
+*
+*  ENDIF.
+
+
+  CLEAR lv_comp_oper.
+  SELECT SINGLE zparam_value INTO @DATA(ldv_comp_oper) FROM ziosparams
+    WHERE param_name = 'IASSEMBLE_COMP_OPERATION'.  "<-Operation on which table records in ZZSS_CONFIRMED table are deleted...
+
+  IF sy-subrc = 0 AND ldv_comp_oper IS NOT INITIAL.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+      EXPORTING
+        input  = ldv_comp_oper
+      IMPORTING
+        output = lv_comp_oper.
+  ENDIF.
+
+
+
+*<I>MIS-10555 DCrone 2023 - B
+
+* 4 - Execute transaction ZC004 via BDC and return messages.
+
+* Write BDC for call transaction.
+  CLEAR l_lmnga.
+  l_lmnga = p_lmnga.
+  SHIFT l_lmnga LEFT DELETING LEADING space.
+
+  CLEAR bdcdata. REFRESH bdcdata[].
+  PERFORM bdc_dynpro      USING: 'ZCDP0001_PROD_ORDER_CONF' '0100'.
+  PERFORM bdc_field       USING: 'BDC_OKCODE' '=ZCO11N',
+                                 'BDC_CURSOR' 'GV_OPTION'.
+
+  PERFORM bdc_dynpro      USING: 'ZCDP0001_PROD_ORDER_CONF' '0103'.
+  PERFORM bdc_field       USING: 'BDC_OKCODE' '=SAVE_CO11N_HDR',
+                                 'BDC_CURSOR' 'GV_ORDER',
+                                 'GV_ORDER'    p_aufnr,
+                                 'GV_OPR_ACTV' p_vornr,
+                                 'GV_QTY'      l_lmnga,
+                                 'AFRUD-PERNR' p_pernr.
+
+  EXPORT gt_batches TO MEMORY ID 'ZIOSBATCH'.
+
+  CLEAR itab. REFRESH itab[].
+  EXPORT c_assemble TO MEMORY ID 'ZZIASSEBMLE'.
+  CALL TRANSACTION 'ZC004' USING bdcdata MODE 'N' MESSAGES INTO itab.
+
+  IF NOT itab[] IS INITIAL.
+    LOOP AT itab. "WHERE MSGTYP = 'E'.
+      CLEAR: gs_return, gs_msgno.
+      CLEAR: gs_msgv1, gs_msgv2, gs_msgv3, gs_msgv4.
+      gs_msgno = itab-msgnr.
+      gs_msgv1 = itab-msgv1.
+      gs_msgv2 = itab-msgv2.
+      gs_msgv3 = itab-msgv3.
+      gs_msgv4 = itab-msgv4.
+
+      CALL FUNCTION 'BALW_BAPIRETURN_GET2'
+        EXPORTING
+          type   = itab-msgtyp  "'E'
+          cl     = itab-msgid
+          number = gs_msgno
+          par1   = gs_msgv1
+          par2   = gs_msgv2
+          par3   = gs_msgv3
+          par4   = gs_msgv4
+        IMPORTING
+          return = gs_return.
+
+      IF NOT gs_return IS INITIAL.
+        APPEND gs_return TO return.
+        IF    gs_return-type =  'E'
+           OR gs_return-type = 'A'.
+          exp_rc = '4'.
+        ENDIF.
+      ENDIF.
+
+    ENDLOOP.
+  ENDIF.
+
+  IF NOT gt_return[] IS INITIAL.
+    return[] = gt_return[].
+  ENDIF.
+
+  IF exp_rc = 4.
+    RETURN.
+  ELSE.
+
+*<I>MIS-10555/MIS-10956 DCrone 11/2022 - B
+*- Delete record from MachineLocator table....
+    SELECT SINGLE zparam_value FROM ziosparams INTO @DATA(ldv_pval_mo)
+           WHERE param_name = 'IMACHINELOCATOR_COMP_OPER'.
+
+    IF sy-subrc = 0 AND p_vornr = ldv_pval_mo.
+
+      SELECT SINGLE sernr INTO @DATA(ldv_sernr)
+        FROM zv_psw_serialnbr
+             WHERE aufnr = @p_aufnr.
+
+      IF sy-subrc = 0 AND ldv_sernr IS NOT INITIAL.
+        DELETE FROM zmlsn_pending WHERE gernr = ldv_sernr.
+        COMMIT WORK.
+      ENDIF.
+    ENDIF.
+
+
+    CLEAR: gv_sernr, lv_matnr, lv_werks, lv_ecom_sto, lv_addon_sto.
+*    IF ldv_shipping_revamp IS NOT INITIAL.                      "<M>MIS-13328 DCrone 7/2024
+* Get material number and serial number.
+    SELECT SINGLE plnbez INTO lv_matnr FROM afko  WHERE aufnr EQ p_aufnr.
+    SELECT SINGLE werks INTO lv_werks FROM aufk WHERE aufnr EQ p_aufnr.
+    SELECT SINGLE b~sernr INTO gv_sernr
+         FROM ser05 AS a INNER JOIN objk AS b ON a~obknr = b~obknr
+         WHERE a~ppaufnr = p_aufnr.
+    SELECT SINGLE zzframe_size INTO w_zzframesize FROM mara WHERE matnr EQ lv_matnr.
+
+    IF ldv_shipping_revamp IS NOT INITIAL.                      "<M>MIS-13328 DCrone 7/2024
+*<I>MIS-10555/MIS-10956 DCrone 11/2022 - E
+
+*- Get STO Create operations by plant and framesize...
+      SELECT SINGLE * FROM zzframesize_sto INTO @DATA(ldv_fs_opers)
+         WHERE werks = @lv_werks AND
+               zzframe_size = @w_zzframesize.
+
+      IF sy-subrc = 0 AND p_vornr = ldv_fs_opers-ecom_sto_oper.
+        lv_ecom_sto = abap_true.
+      ENDIF.
+
+      IF sy-subrc = 0 AND p_vornr = ldv_fs_opers-add_on_oper.
+        lv_addon_sto = abap_true.
+      ENDIF.
+
+    ELSE.
+
+      SELECT SINGLE zparam_value FROM ziosparams INTO @DATA(ldv_pval)
+             WHERE param_name = 'ECOM_STO_OPERATION'.
+      IF sy-subrc = 0 AND p_vornr = ldv_pval.
+*<I>MIS-10555/MIS-10956 DCrone 06/2024 - B
+        lv_ecom_sto = abap_true.
+      ENDIF.
+    ENDIF.
+*<I>MIS-10555/MIS-10956 DCrone 06/2024 - E
+
+*- Trigger final ECOM STO workflow.
+    CLEAR lv_wfkey.
+*<C>MIS-10555/MIS-10956 DCrone 02/2023 - B
+    CLEAR lv_wfkey_ao.
+*      CONCATENATE p_pernr p_aufnr INTO lv_wfkey.
+
+    IF lv_ecom_sto EQ abap_true OR                  "<-ECOM STO Operation matches...
+       lv_addon_sto EQ abap_true.                   "<-Add On Operation matches...  "<I>MIS-10555/MIS-10956 DCrone
+
+      IF lv_ecom_sto EQ abap_true.
+        IF sy-sysid = 'PRD' AND ldv_shipping_revamp = abap_false.
+          CONCATENATE p_pernr p_aufnr INTO lv_wfkey.
+        ELSE.
+          CONCATENATE p_pernr p_aufnr p_vornr INTO lv_wfkey.
+        ENDIF.
+      ENDIF.
+
+      IF lv_addon_sto EQ abap_true.
+        CONCATENATE p_pernr p_aufnr p_vornr INTO lv_wfkey_ao.
+      ENDIF.
+*<R>MIS-10555/MIS-10956 DCrone 02/2023 - E
+
+*<I>MIS-11057 DCrone 10/2022 - B
+*- Validate that this workflow has not already been triggered...
+      REFRESH lt_worklist.
+
+      CALL FUNCTION 'SAP_WAPI_WORKITEMS_TO_OBJECT'
+        EXPORTING
+          objtype                  = lv_object_type  "ZPSW  "<C>MIS-10555/MIS-10956 DCrone 6/2024
+          objkey                   = lv_wfkey
+          selection_status_variant = '0000'
+        TABLES
+          worklist                 = lt_worklist.
+
+
+      lv_wf_triggered = abap_false.
+      LOOP AT lt_worklist INTO ls_worklist
+                           WHERE wi_stat = 'READY'    OR
+                                 wi_stat = 'SELECTED' OR
+                                 wi_stat = 'STARTED'  OR
+                                 wi_stat = 'COMPLETED'.
+        lv_wf_triggered = abap_true.
+        EXIT.
+      ENDLOOP.
+    ENDIF.                                              "<I>MIS-10555/MIS-10956 DCrone 6/2024
+
+    IF lv_wf_triggered = abap_false.
+*- Trigger ecom sto workflow...
+*<I>MIS-11057 DCrone 10/2022 - E
+      IF lv_ecom_sto EQ abap_true.                      "<I>MIS-10555/MIS-10956 DCrone
+
+        CLEAR lv_object_type.
+
+        IF sy-sysid = 'PRD' AND ldv_shipping_revamp = abap_false.
+          lv_object_type = 'ZPSW'.
+        ELSE.
+          lv_object_type = 'ZPSW_NEW'.
+        ENDIF.
+
+        CALL FUNCTION 'SAP_WAPI_CREATE_EVENT'
+          EXPORTING
+            object_type = lv_object_type    "ZPSW       "<C>MIS-10555/MIS-10956 DCrone 6/2024
+            object_key  = lv_wfkey
+            event       = 'TRIGGER_STO_WF'
+            commit_work = 'X'.
+
+      ENDIF.
+
+*<I>MIS-10555/MIS-10956 DCrone 02/2023 - B
+      IF lv_addon_sto = abap_true AND
+         ldv_shipping_revamp = abap_true.
+
+        CLEAR lv_object_type.
+        lv_object_type = 'ZPSW_NEW'.
+
+*- Trigger Add-On operation create and STO Create workflow...
+        CALL FUNCTION 'SAP_WAPI_CREATE_EVENT'
+          EXPORTING
+            object_type = lv_object_type
+            object_key  = lv_wfkey_ao
+            event       = 'TRIGGER_ADD_ON_STO_WF'
+            commit_work = 'X'.
+      ENDIF.
+*<I>MIS-10555/MIS-10956 DCrone 02/2023 - E
+    ENDIF.
+
+    IF lv_flag = 'X'.
+
+      CLEAR lv_aufpl.
+      SELECT SINGLE aufpl INTO lv_aufpl FROM afko
+        WHERE aufnr = p_aufnr.
+
+      IF sy-subrc = 0.
+        SELECT SINGLE steus INTO lv_steus FROM afvc
+          WHERE aufpl = lv_aufpl AND
+                vornr = p_vornr.
+
+        IF lv_steus = 'HA05'.          "Last operation
+
+*- Trigger final operation workflow.
+          CLEAR lv_wfkey.
+          CONCATENATE p_pernr p_aufnr INTO lv_wfkey.
+
+          CALL FUNCTION 'SAP_WAPI_CREATE_EVENT'
+            EXPORTING
+              object_type = 'ZPSW'
+              object_key  = lv_wfkey
+              event       = 'TRIGGER_WF'
+              commit_work = 'X'.
+
+        ENDIF.
+      ENDIF.
+
+    ENDIF.
+
+*- Create Next Generation Software Documents.
+    IF lv_zzstorm_software IS NOT INITIAL.
+      IF NOT lv_sltxa1 IS INITIAL.
+
+        IF lv_ltxa1 IS INITIAL.
+          SELECT SINGLE aufpl INTO lv_aufpl FROM afko
+          WHERE aufnr = p_aufnr.
+          IF sy-subrc = 0.
+            CLEAR lv_ltxa1.
+            SELECT SINGLE ltxa1 INTO lv_ltxa1 FROM afvc
+            WHERE aufpl = lv_aufpl AND
+            vornr = p_vornr.
+          ENDIF.
+        ENDIF.
+
+        IF lv_ltxa1 EQ lv_sltxa1.
+
+          CLEAR gs_return.
+          CALL FUNCTION 'ZHS_NGC_SOFTWARE_CREATE'
+            EXPORTING
+              imp_aufnr = p_aufnr
+            CHANGING
+              gv_return = gs_return.
+
+          APPEND gs_return TO return.
+
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+* MIS-8637. Begin Insert 07/2021
+*- Create Next Generation Software Documents Initial Files.
+    IF lv_zzstorm_software IS NOT INITIAL.
+      LOOP AT lt_s1txali INTO lv_sltxa1.
+        IF NOT lv_sltxa1 IS INITIAL.
+
+          IF lv_ltxa1 IS INITIAL.
+            SELECT SINGLE aufpl INTO lv_aufpl FROM afko
+            WHERE aufnr = p_aufnr.
+            IF sy-subrc = 0.
+              CLEAR lv_ltxa1.
+              SELECT SINGLE ltxa1 INTO lv_ltxa1 FROM afvc
+              WHERE aufpl = lv_aufpl AND
+              vornr = p_vornr.
+            ENDIF.
+          ENDIF.
+
+          IF lv_ltxa1 EQ lv_sltxa1.
+
+            CLEAR gs_return.
+            CALL FUNCTION 'ZHS_NGC_SOFTWARE_CREATE'
+              EXPORTING
+                imp_aufnr         = p_aufnr
+                imp_initial_files = abap_true
+                imp_plant         = gv_werks
+              CHANGING
+                gv_return         = gs_return.
+
+            APPEND gs_return TO return.
+
+            EXIT.           "Exit loop after NGC initial files Generation
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+* MIS-8637. End Insert
+
+*- Record serial number for iMachineLocator...
+    CLEAR lv_ml_oper.
+    SELECT SINGLE zparam_value INTO @DATA(ldv_ml_oper) FROM ziosparams
+      WHERE param_name = 'IMACHINELOCATOR_OPER'.
+
+    IF sy-subrc = 0 AND ldv_ml_oper IS NOT INITIAL.
+      CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+        EXPORTING
+          input  = ldv_ml_oper
+        IMPORTING
+          output = lv_ml_oper.
+
+      IF lv_ml_oper = p_vornr.
+        CALL FUNCTION 'ZWEB_SERV_IMACHLOC_SN_POST'
+          EXPORTING
+            imp_aufnr = p_aufnr
+            imp_gernr = gv_sernr
+            imp_matnr = lv_matnr
+            imp_werks = gv_werks.
+      ENDIF.
+    ENDIF.
+
+*<I>MIS-10555/MIS-10956 DCrone 11/2022 - B
+*- If the "RETURN OPERATION" is confirmed, delete corresponding records for zzss_complete...
+
+    IF lv_comp_oper IS NOT INITIAL AND
+       p_vornr = lv_comp_oper.
+
+      DELETE FROM zzss_confirmed WHERE aufnr = p_aufnr.
+      COMMIT WORK.
+
+    ENDIF.
+
+*<I>MIS-10555/MIS-10956 DCrone 11/2022 - E
+
+**** NEW iAssemble 3.0 code ******************
+* 1) check if operation = 6599 (can use global parameter if you want)
+* 2) check if p_printer is set (this is only maintained for person carrying printer)
+* if both of the above are true; then:
+*   - Get serial# from production order
+*   - call custom print program to print label to passed in printer
+*"     VALUE(P_AUFNR) TYPE  AUFNR
+
+*<M>MIS-11155/MIS-10956 DCrone 3/2023 - B
+*** Logic moved further up in the code ***
+*    CLEAR lv_sn_oper.
+*    SELECT SINGLE zparam_value INTO @DATA(ldv_sn_label_oper) FROM ziosparams
+*      WHERE param_name = 'SERIAL_NO_LABEL_OPER'.
+*
+*    IF sy-subrc = 0 AND ldv_sn_label_oper IS NOT INITIAL.
+*      CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+*        EXPORTING
+*          input  = ldv_sn_label_oper
+*        IMPORTING
+*          output = lv_sn_oper.
+*    ELSE.
+*      lv_sn_oper = '6599'.
+*    ENDIF.
+*<M>MIS-11155/MIS-10956 DCrone 3/2023 - E
+
+    IF lv_sn_oper EQ p_vornr AND p_printer NE space.
+
+*<I>MIS-10555/MIS-10956 DCrone 03/2003 - B
+*- Load confirmed shipping material records....
+      IF lt_zzss_confirmed[] IS NOT INITIAL.
+        CLEAR lv_zzss_confirmed.
+        LOOP AT lt_zzss_confirmed INTO lv_zzss_confirmed.
+          INSERT INTO zzss_confirmed VALUES lv_zzss_confirmed.
+          COMMIT WORK.
+          CLEAR lv_zzss_confirmed.
+        ENDLOOP.
+      ENDIF.
+
+*<I>MIS-10555/MIS-10956 DCrone 03/2003 - E
+
+      SHIFT p_aufnr RIGHT DELETING TRAILING space.
+      OVERLAY p_aufnr WITH '000000000000'.
+      CALL FUNCTION 'ZHS_PRINT_MCH_SERIAL'
+        EXPORTING
+          p_aufnr        = p_aufnr
+          p_vornr        = p_vornr
+          p_printer      = p_printer
+        EXCEPTIONS
+          action_stopped = 1
+          OTHERS         = 2.
+      IF sy-subrc <> 0.
+* Implement suitable error handling here
+      ENDIF.
+
+    ENDIF.
+
+    IF p_vornr EQ  '7000'.
+*<M>MIS-10555/MIS-10956 DCrone 11/2022 - B
+**<-Moved further up in the logic
+*      CLEAR: gv_sernr, lv_matnr.
+** Get material number and serial number.
+*      SELECT SINGLE plnbez INTO lv_matnr FROM afko  WHERE aufnr EQ p_aufnr.
+*      SELECT SINGLE b~sernr INTO gv_sernr
+*           FROM ser05 AS a INNER JOIN objk AS b ON a~obknr = b~obknr
+*           WHERE a~ppaufnr = p_aufnr.
+*      SELECT SINGLE zzframe_size INTO w_zzframesize FROM mara WHERE matnr EQ lv_matnr.
+*<M>MIS-10555/MIS-10956 DCrone 11/2022 - E
+
+      SELECT SINGLE padest INTO w_padestf FROM zmframesize_ll WHERE framesize EQ w_zzframesize.
+      IF sy-subrc EQ 0.
+        SHIFT gv_sernr LEFT DELETING LEADING '0'.
+        CALL FUNCTION 'ZHS_PRINT_VIN_SERIAL2'
+          EXPORTING
+            p_aufnr        = p_aufnr
+            serialnb       = gv_sernr
+            tddest         = w_padestf
+            p_prv          = ' '
+            p_prt          = 'X'
+            p_prm          = ' '
+          IMPORTING
+            exp_rc         = subrc
+          EXCEPTIONS
+            action_stopped = 1
+            OTHERS         = 2.
+        IF sy-subrc <> 0.
+* Implement suitable error handling here
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+*** 1) is this a milestone operation - check AFVC-LTXA1
+    SELECT SINGLE aufpl INTO lv_aufpl FROM afko
+      WHERE aufnr = p_aufnr.
+    IF sy-subrc = 0.
+      CLEAR lv_ltxa1.
+      SELECT SINGLE ltxa1 INTO lv_ltxa1 FROM afvc
+        WHERE aufpl = lv_aufpl AND
+              vornr = p_vornr.
+**************************************look only at the currect iWorkbench milestones...
+      IF lv_ltxa1 =  'CONFIRM CONTROL'    "Milestone - Control
+      OR lv_ltxa1 =  'CONFIRM CAST'       "Milestone - Cast
+      OR lv_ltxa1 =  'CONFIRM BASIC'      "Milestone - Basic
+      OR lv_ltxa1 =  'CONFIRM ENCLOSURE'  "Milestone - Enclosure
+      OR lv_ltxa1 =  'CONFIRM COMPLETE'.  "Milestone - Complete
+*** 2) write BDC to clear VPC that is now used to hold the milestone priority
+        SHIFT p_aufnr RIGHT DELETING TRAILING space.
+        OVERLAY p_aufnr WITH '000000000000'.
+* BDC houskeeping
+        FREE bdcdata.
+        CLEAR:   bdcdata.
+        REFRESH: bdcdata.
+* Screen #1
+        PERFORM bdc_dynpro USING 'SAPLCOKO1' '0110'.
+        PERFORM bdc_field  USING 'CAUFVD-AUFNR'   p_aufnr.
+        PERFORM bdc_field  USING 'BDC_OKCODE'  '/00'.
+
+* Screen #2
+        PERFORM bdc_dynpro USING 'SAPLCOKO1' '0115'.
+        PERFORM bdc_field  USING 'BDC_OKCODE'  '=+COI'.
+
+* Screen #3
+        PERFORM bdc_dynpro USING 'SAPLCOKO1' '0115'.
+        PERFORM bdc_field  USING 'GV_VPC'    '!'.             "Clear Field
+        PERFORM bdc_field  USING 'BDC_OKCODE'  '/00'.
+
+* Screen #4
+        PERFORM bdc_dynpro USING 'SAPLCOKO1' '0115'.
+        PERFORM bdc_field  USING 'BDC_OKCODE'  '=BU'.
+*
+*                          A  Display all screens
+*                          E  Display errors
+*                          N  Background processing
+*                          P  Background processing; debugging possible
+        options-dismode = 'E'.
+        options-defsize = 'X'.
+
+        CALL TRANSACTION 'CO02' USING bdcdata OPTIONS FROM options.
+* BDC houskeeping
+        FREE bdcdata.
+        CLEAR:   bdcdata.
+        REFRESH: bdcdata.
+      ENDIF.
+    ENDIF.
+
+  ENDIF.
+
+*- Insert/Update Data Tracking Information....
+
+*- Get Serial Number....
+  CLEAR: gv_equip_details, gt_operations. FREE gt_operations.
+  CALL FUNCTION 'ZHS_GET_PR_ORDER_INFORMATION'
+    EXPORTING
+      i_production_order = p_aufnr
+    IMPORTING
+      e_serial_number    = gv_equip_details
+    TABLES
+      ot_operations      = gt_operations.
+
+
+  IF gv_equip_details-sernr IS NOT INITIAL.
+
+*- Get MBR Number....
+    CLEAR gv_mbr_info.
+    PERFORM get_mbr_number USING gv_equip_details-sernr
+                           CHANGING gv_mbr_info.
+*{BEGIN OF MIS-12815 - FCHING
+*    CHECK gv_mbr_info-doknr IS NOT INITIAL.
+    IF gv_mbr_info-doknr IS NOT INITIAL.
+*}END OF MIS-12815 - FCHING
+*- Get Date and time of confirmation.
+      DO 3 TIMES.
+        CLEAR lv_afru.
+        SELECT rueck rmzhl ersda aufnr vornr erzet INTO CORRESPONDING FIELDS OF lv_afru UP TO 1 ROWS
+          FROM afru WHERE ersda = sy-datum AND
+                          aufnr = p_aufnr  AND
+                          vornr = p_vornr
+            ORDER BY rmzhl DESCENDING.
+        ENDSELECT.
+        IF sy-subrc = 0.
+          EXIT.
+        ELSE.
+          WAIT UP TO 1 SECONDS.
+        ENDIF.
+      ENDDO.
+
+      IF imp_dt_numbs[] IS NOT INITIAL.
+        REFRESH gt_dtnumbers.
+        SELECT * FROM zim_dt_data INTO TABLE @DATA(ldt_dtnumbs1)
+          FOR ALL ENTRIES IN @imp_dt_numbs
+            WHERE parent_dt_numb = @imp_dt_numbs-ztrackingnumber.
+
+
+        SELECT * FROM zim_dt_data INTO TABLE @DATA(ldt_dtnumbs2)
+          FOR ALL ENTRIES IN @imp_dt_numbs
+            WHERE zdt_numb = @imp_dt_numbs-ztrackingnumber.
+
+        IF sy-subrc = 0.
+          SELECT * FROM zim_dt_data INTO TABLE @DATA(ldt_dtnumbs3)
+            FOR ALL ENTRIES IN @ldt_dtnumbs2
+              WHERE parent_dt_numb = @ldt_dtnumbs2-zdt_numb.
+        ENDIF.
+
+        IF ldt_dtnumbs1[] IS NOT INITIAL.
+          LOOP AT ldt_dtnumbs1 INTO DATA(numbs1).
+            MOVE: numbs1-zdt_numb TO gv_dt_numb-ztrackingnumber,
+                  numbs1-matnr    TO gv_dt_numb-material.
+            APPEND gv_dt_numb TO gt_dtnumbers.
+            CLEAR gv_dt_numb.
+          ENDLOOP.
+        ENDIF.
+
+        IF ldt_dtnumbs2[] IS NOT INITIAL.
+          LOOP AT ldt_dtnumbs2 INTO DATA(numbs2).
+            MOVE: numbs2-zdt_numb TO gv_dt_numb-ztrackingnumber,
+                  numbs2-matnr    TO gv_dt_numb-material.
+            APPEND gv_dt_numb TO gt_dtnumbers.
+            CLEAR gv_dt_numb.
+          ENDLOOP.
+        ENDIF.
+
+        IF ldt_dtnumbs3[] IS NOT INITIAL.
+          LOOP AT ldt_dtnumbs3 INTO DATA(numbs3).
+            MOVE: numbs3-zdt_numb TO gv_dt_numb-ztrackingnumber,
+                  numbs3-matnr    TO gv_dt_numb-material.
+            APPEND gv_dt_numb TO gt_dtnumbers.
+            CLEAR gv_dt_numb.
+          ENDLOOP.
+        ENDIF.
+
+        APPEND LINES OF imp_dt_numbs[] TO gt_dtnumbers[].
+        SORT gt_dtnumbers BY ztrackingnumber.
+        DELETE ADJACENT DUPLICATES FROM gt_dtnumbers[] COMPARING ALL FIELDS.
+      ENDIF.
+
+      CLEAR gv_dt_numb.
+      LOOP AT gt_dtnumbers INTO gv_dt_numb.
+        CLEAR: gv_zcal_year, gv_zcal_month, gv_zdt_numb.
+        gv_zcal_year = gv_dt_numb-ztrackingnumber(2).
+        gv_zcal_month = gv_dt_numb-ztrackingnumber+2(2).
+        gv_zdt_numb = gv_dt_numb-ztrackingnumber+4.
+
+        PERFORM update_mbr USING gv_mbr_info
+                                 gv_equip_details-sernr
+                                 p_aufnr
+                                 p_vornr
+                                 lv_afru
+                           CHANGING lt_return.
+
+      ENDLOOP.
+      IF lt_return[] IS NOT INITIAL.
+        return[] = lt_return[].
+      ENDIF.
+
+*- Update table ZPOCHANGE with Date and personel number on Final Confirmation...
+      IF lv_ltxa1 IS INITIAL.
+        SELECT SINGLE aufpl INTO lv_aufpl FROM afko
+        WHERE aufnr = p_aufnr.
+        IF sy-subrc = 0.
+          CLEAR lv_ltxa1.
+          SELECT SINGLE ltxa1 INTO lv_ltxa1 FROM afvc
+            WHERE aufpl = lv_aufpl AND
+                  vornr = p_vornr.
+        ENDIF.
+      ENDIF.
+
+      IF lv_ltxa1 = 'CONFIRM FINAL'.
+*- Check to see if this PO has been flaged as a Changed PO...
+        SELECT SINGLE * FROM zpochange INTO @DATA(ldv_zpochange)
+          WHERE aufnr = @p_aufnr AND
+                sernr = @gv_equip_details-sernr.
+
+        IF sy-subrc = 0.
+          ldv_zpochange-pernr = p_pernr.   "<- Personnel Number of manager/supervisor who confirmed this operation.
+          ldv_zpochange-ssevd = sy-datum.  "<- Date of confirmation.
+          MODIFY zpochange FROM ldv_zpochange.
+          COMMIT WORK.
+        ENDIF.
+      ENDIF.
+
+    ENDIF.
+  ENDIF."MIS-12815 - FCHING
+*- Create Delivery Document...
+  REFRESH lt_message_return. CLEAR gv_del_err.
+
+  PERFORM create_delivery_doc USING p_vornr p_aufnr p_pernr
+                              CHANGING lt_message_return.
+
+  IF lt_message_return IS NOT INITIAL.
+    CLEAR wa_message_return.
+    LOOP AT lt_message_return INTO wa_message_return.
+      IF wa_message_return-type = 'E'.
+        APPEND wa_message_return TO return.
+        exp_rc = 5.
+      ENDIF.
+    ENDLOOP.
+  ENDIF.
+
+  LOOP AT return ASSIGNING FIELD-SYMBOL(<message>).
+    IF <message>-type = 'S'.
+      IF <message>-id NE 'RU' AND
+         <message>-number NE '100'.
+        CLEAR <message>-type.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+
+  DELETE return[] WHERE type IS INITIAL.
+
+  DATA:
+    lt_messages	      TYPE bapiret2_t,
+    lv_success        TYPE boole_d,
+    lt_confirmed_oper TYPE STANDARD TABLE OF bapi_order_operation1.
+
+  CALL FUNCTION 'ZSNP_SO_CHG_RECONF_CONFIRM'
+    EXPORTING
+      iv_to_aufnr      = p_aufnr
+      iv_do_check      = abap_true
+    IMPORTING
+      et_messages      = lt_messages
+      ev_success       = lv_success
+    TABLES
+      t_confirmed_oper = lt_confirmed_oper.
+
+  IF lv_success IS INITIAL.
+    READ TABLE lt_messages TRANSPORTING NO FIELDS WITH KEY id      = 'ZSNP_SO_CHG_RECONF'
+                                                           type    = 'E'
+                                                           number  = '009'.
+    IF sy-subrc IS NOT INITIAL.
+      APPEND LINES OF lt_messages TO return[].
+    ENDIF.
+  ELSE.
+    CALL FUNCTION 'ZSNP_SO_CHG_RECONF_CONFIRM_UPD' IN UPDATE TASK
+      EXPORTING
+        iv_to_aufnr = p_aufnr.
+
+    COMMIT WORK.
+  ENDIF.
+
+*{BEGIN OF MIS-12815 - FCHING
+  IF exp_rc EQ '0'.
+    CALL FUNCTION 'Z_WEB_SERV_IASSEMB_CREATE_OPRV'
+      EXPORTING
+        po_number   = p_aufnr
+        op_number   = p_vornr
+        emp_id      = p_pernr
+        fixed       = p_found_fixed
+        explanation = p_explanation.
+  ENDIF.
+*}END OF MIS-12815 - FCHING
+*
+
+*Start of INSERT JIMLOPEZ 04/29/2025
+  IF exp_rc EQ 0.
+    CALL FUNCTION 'ZKIT_RTKITPROCESSDISP'
+      EXPORTING
+        iv_order = p_aufnr.
+
+    COMMIT WORK.
+  ENDIF.
+*End of INSERT JIMLOPEZ 04/29/2025
+
+ENDFUNCTION.
